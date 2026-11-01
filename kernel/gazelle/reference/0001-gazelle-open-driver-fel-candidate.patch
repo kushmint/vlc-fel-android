@@ -1,0 +1,66 @@
+--- a/drivers/amlogic/media/enhancement/amdolby_vision/amdv.c
++++ b/drivers/amlogic/media/enhancement/amdolby_vision/amdv.c
+@@ -1630,16 +1630,14 @@
+ 	if (type == VFRAME_EVENT_PROVIDER_UNREG) {
+ 		pr_info("%s, provider %s unregistered\n",
+ 			__func__, provider_name);
+-		if (!multi_dv_mode)/*dvel is not used for multi-mode*/
+-			dv_vf_light_unreg_provider();
++		dv_vf_light_unreg_provider();
+ 		return -1;
+ 	} else if (type == VFRAME_EVENT_PROVIDER_QUREY_STATE) {
+ 		return RECEIVER_ACTIVE;
+ 	} else if (type == VFRAME_EVENT_PROVIDER_REG) {
+ 		pr_info("%s, provider %s registered\n",
+ 			__func__, provider_name);
+-		if (!multi_dv_mode)/*dvel is not used for multi-mode*/
+-			dv_vf_light_reg_provider();
++		dv_vf_light_reg_provider();
+ 	}
+ 	return 0;
+ }
+--- a/drivers/amlogic/media/enhancement/amdolby_vision/amdv_hw.c
++++ b/drivers/amlogic/media/enhancement/amdolby_vision/amdv_hw.c
+@@ -1375,8 +1375,8 @@
+ {
+ 	u32 count;
+ 	u32 bypass_flag = 0;
+-	int el_enable = 0;/*default 0?*/
+-	int el_41_mode = 0;/*default 0?*/
++	int el_enable = !!new_m_dovi_setting.input[0].el_flag;
++	int el_41_mode = !!new_m_dovi_setting.input[0].el_halfsize_flag;
+ 	int composer_enable =
+ 		core1a_enable && el_enable && (amdv_mask & 1);
+ 	int i;
+@@ -1908,8 +1908,8 @@
+ {
+ 	u32 count;
+ 	u32 bypass_flag = 0;
+-	int el_enable = 0;/*default 0?*/
+-	int el_41_mode = 0;/*default 0?*/
++	int el_enable = !!new_m_dovi_setting.input[0].el_flag;
++	int el_41_mode = !!new_m_dovi_setting.input[0].el_halfsize_flag;
+ 	int composer_enable =
+ 		core1b_enable && el_enable && (amdv_mask & 1);
+ 	int i;
+--- a/drivers/amlogic/media/video_sink/video.c
++++ b/drivers/amlogic/media/video_sink/video.c
+@@ -4196,7 +4196,7 @@
+ 		if (dvel_size != new_dvel_w)
+ 			dvel_changed = true;
+ 		ret = set_layer_display_canvas
+-			(layer, vf, layer->cur_frame_par,
++			(&vd_layer[1], vf, layer->cur_frame_par,
+ 			layer_info);
+ 		dvel_status = true;
+ 	} else if (dvel_status) {
+@@ -4293,8 +4293,7 @@
+ 		int ret = amdv_update_metadata(vf, vd_path, false);
+ 
+ 		if ((!is_amdv_el_disable() ||
+-		    for_amdv_certification()) &&
+-		    !is_multi_dv_mode())
++		    for_amdv_certification()))
+ 			cur_dispbuf2 = amdv_vf_peek_el(vf);
+ 		if (ret == 0) {
+ 			/* setting generated for this frame */

@@ -1,67 +1,25 @@
-# dvfelplay
+# libdvfelplay on Gazelle
 
-Dolby Vision profile 7 FEL playback on the Android firmware of Amlogic S928X players (Dune HD, R_volution)
-for any MediaCodec based player: a small C API (used by VLC FEL).
+Player-side support for hardware Dolby Vision Profile 7 FEL composition on Fire TV Cube 3. Based on [djnice's library](https://github.com/djnice/vlc-fel-android/tree/main/libdvfelplay).
 
-The player keeps decoding the base layer with its own MediaCodec instance (Dolby Vision decoder, SurfaceView)
-and passes every access unit through `dvfp_filter()`: the RPU goes to the decoder as profile 8.1 with a no-op
-mapping, the EL NAL units are taken out. In FEL mode the library decodes the EL (second MediaCodec, imported
-by the `dvfel` kernel module) and composes BL + EL + original RPU mapping on the GPU for every displayed frame.
-See `include/dvfelplay.h` for the API and its call sequence.
+The VLC patches call the C API in [`include/dvfelplay.h`](include/dvfelplay.h). On Gazelle the library keeps the Profile 7 RPU, extracts the enhancement-layer access units, and decodes them through a second hardware HEVC decoder. Base-layer timestamps and RPU CRCs identify the matching native enhancement frames for the kernel helper.
 
-Requirements: the `dvfel` kernel module `2026.10.06.2` or newer loaded, `/dev/dvfel` accessible. The library
-bundles the module (`DVFEL_KO` at build time) and installs it on request: `dvfp_module_install()` loads it with
-root (`su`; asks through a player callback to switch the firmware's root access on for the installation) and
-installs it with a boot script into the Dune HD firmware's boot hook. The Dune HD / R_volution userspace is
-32-bit: `armeabi-v7a`.
+The tested seek configuration retains native images until the display reports completion, with three acquired images available for 4K60 playback. Release fences and display-owned buffers survive decoder flushes. A short pre-flush drain and bounded frame waits handle the transition to the new playback position.
 
-Lead time (module `2026.10.07.1`): on Android the video composer hands each frame out only at its display
-vsync, leaving the GPU about one frame period. The library asks the module for a lead time
-(`DVFEL_IOC_SET_LEAD`, `out_lead_ms`, 125 ms): the player presents every frame `dvfp_present_lead_ns()` early
-and the module holds the composed frame back to its vsync.
+## Requirements
 
-Amlogic S905X4 (SC2, `ro.board.platform` `sc2`, Dune HD 5.4.125 firmware): the SoC's Dolby Vision core
-composes. The RPU goes to the decoder as it is (profile 7), every BL access unit is reported to the SC2 module
-(`DVFEL_IOC_SC2_BL_HINT`: pts + RPU CRC), each EL picture is queued there (`DVFEL_IOC_SC2_EL_QUEUE`) and its
-image goes back to the reader at once with the module's release fence; no GPU thread, no demo mode (`dvfp_fel`
-holds `sc2=1`). Module `2026.10.25.2` or newer; the SC2 build is bundled with `DVFEL_KO_SC2` and installed by
-`dvfp_module_install()` on that SoC.
+The matching [Gazelle helper](../kernel/gazelle/) must already be loaded, with access to `/dev/dvfel` granted to the player. The Gazelle path does not run the upstream firmware installer. Without an accessible helper, FEL composition is unavailable.
 
-## Layout
+The test library is built for `armeabi-v7a` / Android API 26. The Cube uses 32-bit applications with an ARM64 kernel.
 
-| Path | Content |
+| Path | Purpose |
 |---|---|
-| `include/dvfelplay.h` | public C API |
-| `src/dvfelplay.cpp` | filter (P7 → P8.1, EL extraction), EL decoder, GPU thread, BL/EL pairing by RPU CRC |
-| `src/felgpu.*` | GLES 3.2 composer |
-| `src/dvfel_uapi.h`, `src/dvfel_sc2_uapi.h` | kernel interfaces (from the kernel modules: S928X, S905X4) |
-| `src/module_install.cpp`, `src/module_blob.S.in`, `src/module_blob_sc2.S.in` | the bundled kernel modules and their installer |
-| `test/` | `dvfp_test`: NativeActivity test player (no audio) for an `.au` file |
-| `tools/mkau.py` | MKV/MP4 → `.au` (Annex-B access units with pts, as a player hands them to MediaCodec) |
-| `build.sh` | library + test APK (WSL/Linux, NDK r28c, libdovi built with cargo-c, `LIBDOVI_DIR`) |
+| `include/dvfelplay.h` | Player-facing C API |
+| `src/dvfelplay.cpp` | Layer extraction, hardware decoder, matching and buffer lifetime |
+| `src/module_install.cpp` | Detect the preloaded helper on Gazelle |
+| `test/` | Minimal video-only test player and EL decoder probe |
+| `tools/mkau.py` | Prepare access units for the minimal test player |
 
-## Test
-
-```
-./build.sh                                  # ~/dvfelplay-work/build/dvfptest.apk
-python3 tools/mkau.py in.mkv test.au
-adb install -r dvfptest.apk
-adb push test.au /sdcard/Android/data/org.dvfel.dvfptest/files/test.au
-adb shell am start -n org.dvfel.dvfptest/android.app.NativeActivity
-adb logcat -s dvfp_test dvfelplay
-```
-
-Switches (`adb shell setprop`): `debug.dvfp.test.fel` (0: conversion only), `debug.dvfp.test.loops`,
-`debug.dvfp.test.seek` (seconds jumped every 10 s), `debug.dvfp.test.codec`; library: `debug.dvfp.dither`
-(0/1/2), `debug.dvfp.pattern`, `debug.dvfp.demo`, `debug.dvfp.nogpu`, `debug.dvfp.profile` (1: GPU pass
-times, 2: frame times and the player's release lead, every 5 s), `debug.dvfp.lead_ms` (lead time override, 0:
-off), `debug.dvfp.dump` (frames for `tools/felbench`).
-
-`test/au_check.sh dvfptest.apk test.au [seek s]` plays the file to its end and fails on frames shown without
-their RPU, a stalled EL decoder or late frames (e.g. Dune HD's `MP4_P7_FEL_STDL.mp4`, whose access units from
-frame 105 on are about half without EL and RPU).
-
-
-## License
+See the [port notes](../docs/gazelle-port.md) for the tested runtime configuration. The inherited build scripts and non-Gazelle paths are retained for reference; they are not Fire OS deployment instructions.
 
 GPL-2.0-or-later.

@@ -7,7 +7,7 @@
 # Output: /work/vlc-android/application/app/build/outputs/apk/dev/, signed with
 # the container's throwaway debug key: re-sign it (apksigner) with your own.
 set -e
-PATCHES=${PATCHES:-/host/vlc/out-patches}
+PATCHES=${PATCHES:-/host/vlc/patches}
 DVFELPLAY_SO=${DVFELPLAY_SO:-/host/vlc/dvfel-libs/armeabi-v7a/libdvfelplay.so}
 VLC_ANDROID_HASH=fc5fa1f4ee0d42b79dca60747aeb9c73cafe6ad1
 LIBVLCJNI_HASH=0b8dc65efb203c86a0476bc337ddd99ecf1c0ef6
@@ -58,7 +58,7 @@ for p in "$PATCHES"/0*.patch; do
   cp "$p" "$dst"
   id=$(sed -n 's/^Message-Id: //p' "$p" | head -1)
   if [ -d libvlcjni/vlc/.git ] && ! (cd libvlcjni/vlc && git log --grep="$id" --oneline | grep -q .); then
-    (cd libvlcjni/vlc && git am --message-id "../libvlc/patches/$(basename "$dst")")
+    (cd libvlcjni/vlc && git -c user.name=signde -c user.email=37275788+signde@users.noreply.github.com am --message-id "../libvlc/patches/$(basename "$dst")")
   fi
 done
 
@@ -93,7 +93,11 @@ sed -i 's|<string name="app_name" translatable="false">VLC</string>|<string name
   application/resources/src/main/res/values/strings.xml
 grep -n '"app_name"' application/resources/src/main/res/values/strings.xml
 
-git config --global user.email djnice@freemail.hu
-git config --global user.name djnice
+for repo in . libvlcjni libvlcjni/vlc; do
+    [ ! -d "$repo/.git" ] || {
+        git -C "$repo" config --local user.name signde
+        git -C "$repo" config --local user.email 37275788+signde@users.noreply.github.com
+    }
+done
 buildsystem/compile.sh -a armeabi-v7a -t "$@"
 ls -la application/app/build/outputs/apk/*/ 2>/dev/null || find . -name "*.apk" -newer /work/vlc-android/build.gradle | head

@@ -1,355 +1,62 @@
-# VLC FEL for Android (Dune HD / R_volution, Amlogic S928X and S905X4)
+# VLC FEL for Fire TV Cube 3
 
-[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%98%95%20buy%20me%20a%20coffee-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/djnice)
+**Experimental software. Use at your own risk.**
 
-> **Proof of concept.** Experimental build for enthusiasts. It installs a kernel module on your player –
-> use at your own risk.
+Experimental Dolby Vision Profile 7 **Full Enhancement Layer (FEL)** playback in Fire OS on the **Fire TV Cube 3 (Gazelle)**.
 
-Dolby Vision **Profile 7 FEL** (full enhancement layer) playback at full quality on the Android firmware of
-Amlogic S928X players (Dune HD, R_volution), in a modified VLC for Android ("VLC FEL",
-`org.videolan.vlc.fel`, installs next to the official VLC). The S5 Dolby Vision hardware has no enhancement
-layer input, so the two layers are composed on the GPU:
+This is a fork of [djnice's VLC FEL for Android](https://github.com/djnice/vlc-fel-android), adapted from his Dune HD S905X4 work. His player modifications and hardware-composer integration made this port possible. Thank you to **djnice**, the upstream contributors, and **VideoLAN**.
 
-```
-VLC demux ─ mediacodec module ─ libdvfelplay: RPU → profile 8.1 (no-op mapping), EL NAL units taken out
-  ├─ BL: MediaCodec (Dolby Vision decoder) → HWC → video_composer.0
-  │        → dvfel (kernel): VICP A, AFBC → linear 10-bit 4:4:4 ─┐
-  └─ EL: 2nd MediaCodec (HEVC) → AImageReader → dmabuf (10-bit AFBC)
-           → DVFEL_IOC_EL_IMPORT: VICP → linear 4:4:4 ─────────────┤
-                                     GPU (felgpu): Lanczos-3 EL upscale, polynomial/MMR prediction,
-                                     NLQ, 12-bit composition, dither ←──┘ (+ original RPU)
-  → GPU writes the dvfel slot's display buffer (linear 10-bit 4:4:4)
-  → dvfel holds it to its vsync (lead time) → video_render.0 → amvideo → Dolby Vision core (profile 8.1)
-```
+## How it works
 
-Since v0.2.0 it also plays **3D MVC (Blu-ray 3D)** in 3D – both views at full resolution, HDMI 1.4 frame
-packing (1080p24) – on 3D displays and projectors, see [3D MVC](#3d-mvc-blu-ray-3d). Since v0.2.1 also from
-Blu-ray **m2ts / .ssif** files, and profile 7 FEL from **dual track / dual PID** files (MP4, m2ts, Ultra HD
-Blu-ray streams), see [Dual layer files](#dual-layer-files-dtdl). Since v0.2.2 a split screen **demo mode**
-compares the FEL composition with the base layer, with measured brightness, see
-[Demo mode](#demo-mode-fel-vs-base-layer). Since v0.2.8 the audio can go to the AV receiver as an **HDMI
-bitstream** (passthrough): Dolby TrueHD (Atmos), DTS-HD MA / DTS:X, E-AC-3 (Atmos), AC-3, DTS, see
-[Audio bitstream](#audio-bitstream-passthrough). Since v0.2.10 also on **Amlogic S905X4 (SC2) Dune HD
-players**, where the SoC's own Dolby Vision core composes the two layers, see
-[Amlogic S905X4](#amlogic-s905x4-sc2-dune-hd).
+The player separates the base and enhancement layers and decodes both in hardware. A Gazelle-specific kernel helper pairs the decoded frames and feeds them to the Cube's Dolby Vision hardware composer. The RPU remains Profile 7; this path does not use GPU composition.
 
-With a **lead time**: VLC presents every frame 3 vsyncs (125 ms at 24 Hz) early and the kernel module holds
-the composed frame back to its vsync. The GPU has ~2.5 frame periods instead of ~1, so its time spikes during
-playback (up to ~110 ms measured) no longer repeat or drop frames, and the picture is in sync with the audio
-(before: 84 ms late). Measured, 4K 24p P7 FEL, 2 minutes each: 0 repeated or dropped frames on a Dune HD
-Pro 8K Plus (R22, MMR chroma; without the lead time: ~25 a minute) and on a Dune HD Pro One 8K Plus (R24).
+Fire OS also needs reversible in-memory corrections to its video driver and one guarded check in the stock Dolby module. The `dovi_vs12.ko` file and firmware partitions remain unchanged.
 
-## Amlogic S905X4 (SC2, Dune HD)
+## Compatibility
 
-The S905X4's Dolby Vision core takes an enhancement layer itself (as in the stream mode dual layer decoder),
-and the Dune HD S905X4 firmware's Dolby Vision driver already has the FEL fixes; but an Android player decodes
-with MediaCodec, which outputs the base layer only. VLC FEL decodes the EL with a second MediaCodec and the
-`dvfel` SC2 kernel module (`kernel/sc2/`) hands each EL picture to the driver as its `dveldec` provider. No GPU
-work, the RPU stays profile 7:
+| Device | Fire OS | Build | Kernel | Status |
+|---|---|---|---|---|
+| Fire TV Cube 3 / Gazelle | 7.7.0.2 | PS7702/4965 | 5.4.125-ab27 | Playback tested |
+| Fire TV Cube 3 / Gazelle | 7.7.1.7 | PS7717/5741 | 5.4.125-ab25 | Playback tested |
 
-```
-VLC demux ─ mediacodec module ─ libdvfelplay: EL NAL units taken out, the profile 7 RPU kept
-  ├─ BL: MediaCodec (Dolby Vision decoder) ─ every access unit: pts + RPU CRC → dvfel (DVFEL_IOC_SC2_BL_HINT)
-  └─ EL: 2nd MediaCodec (HEVC) → AImageReader → the picture to dvfel (DVFEL_IOC_SC2_EL_QUEUE), its image
-           back to the decoder at once with a release fence (the decoder has 12 output buffers in all)
-dvfel (SC2): kprobes on the driver's is_dovi_dual_layer_frame() / dolby_vision_parse_metadata(): the
-  frame's RPU CRC names its pts, the EL picture of that pts goes to the head of the dveldec queue, the frame
-  is marked dual layer; FEL switched on in the driver (enable_fel)
-  → Dolby Vision core: BL + EL + RPU composed by the SoC
-```
+Root and the Fire TV AV Magisk module are required. Other Fire OS builds are not enabled for FEL: the helper checks kernel functions and memory layouts, not just the Dolby module version. This is not a Cube 2 or Fire TV Stick build.
 
-- The `dvfel` SC2 module (`2026.10.25.4`) is bundled next to the S928X one; the installer picks it by the SoC
-  (`ro.board.platform` `sc2`) and installs it the same way (R24: `binit.sh` runs `config/boot`).
-- Tested on a Dune HD Pro Vision 4K, firmware `260303_1721_r24`, on the TV: playback (all frames paired with
-  their EL once the first EL key picture is in), pause, seeks, the installation with the root question, the
-  update of an installed module and the load at boot.
-- After a seek 1–4 frames show without the EL. During a pause the EL decoder logs a few fence wait timeouts.
-- No [demo mode](#demo-mode-fel-vs-base-layer) there: the SoC composes, nothing to compare in the player (the
-  menu item says *not available*).
-- 3D MVC: S928X only. The `mvc3d` module is built for the S928X kernel and does not load on the S905X4: with
-  a 3D display the module installation may ask for root once and then report a failure; MVC plays in 2D.
-- R22 on the S905X4 is not tested; the r25 firmware is not out for the S905X4 yet.
+## Tested playback
 
-## Demo mode (FEL vs. base layer)
-
-A split screen comparison for profile 7 FEL: the left half with the full FEL composition, the right half as
-the base layer converted to profile 8.1 shows it (what a player without FEL support shows). The top of each
-half shows the brightness measured on the active picture (letterbox bars left out: RPU level 5, or bars found
-in the picture) as a level 1 – maximum and average of max(R', G', B'), in nits:
-
-```
-FEL     MAX … AVG … NIT        BL      MAX … AVG … NIT
-RPU L1  MAX … AVG … NIT        FEL-BL  MAX +… AVG +… NIT
-AREA    3840X1600 L5
-```
-
-- **On / off during playback:** player menu (⋯) → *Dolby Vision demo: on / off* – shown while a FEL
-  composition runs, for the current playback; every file starts without it.
-- **Always on:** VLC option `--mediacodec-dovi-demo` (Settings → Advanced → Custom libVLC options).
-- `RPU L1` is the level 1 the file's RPU carries (some files carry none or zeros there).
-- S928X only: on the S905X4 the SoC's Dolby Vision core composes the FEL picture, the menu item shows
-  *Dolby Vision demo: not available*.
-
-## 3D MVC (Blu-ray 3D)
-
-H.264 MVC files are shown in 3D when the display reports 3D support (HDMI EDID), with both views at full
-resolution as HDMI 1.4 **frame packing** (1920x2205, 1080p24). Sources:
-
-- MKV / `.mk3d` (e.g. MakeMKV): the dependent view in the same track.
-- Blu-ray **m2ts** with the dependent view on its own PID (stream type 0x20, e.g. tsMuxeR), and the disc's
-  **`.ssif`** files (`BDMV/STREAM/SSIF/*.ssif`: the base and the dependent view file interleaved; rename to
-  `.m2ts` if the file browser does not list them). VLC's ts demux merges the dependent view into the base
-  view's access units (by DTS); for `.ssif` it drops the dependent view file's PMT and PCRs and, after a seek,
-  reads back the dependent view extent the position needs.
-- Not from Blu-ray ISO images / folders: VLC's Blu-ray access (libbluray) only gives the 2D base view.
-
-```
-VLC demux ─ mediacodec module ─┬─ MediaCodec H.264 (base view, the timing) → HWC → video_composer.0
-                               │     → mvc3d (kernel): replaces every frame by its frame packed picture
-                               │     → video_render.0 → amvideo
-                               └─ libmvc3dplay (every access unit) ─ socket ─ mvc3dhelper (static aarch64)
-                                     edge264-mvc: both views in software → L, 45 lines, R (8-bit 4:2:2)
-HDMI: the firmware's auto frame rate sets 1080p24 (or 2160p24 on a 2160p desktop); mvc3d's probes in the
-stock hdmitx21 make it 1080p24 frame packing (timing, 3D vendor infoframe).
-```
-
-- Pictures in sync with VLC's clock (1 vsync lead time), seeks and pause as usual. Measured on the
-  projector (Optoma, 1080p24 3D): 1430 of 1432 frames shown in a minute, A/V 0 vsyncs; after a seek
-  1–2 frames until the software decoder has caught up.
-- Works from a 1080p and from a 2160p desktop (on 2160p the GUI is moved to where it is on 1080p).
-- 2D displays: the base view in 2D (as before); VLC option `--mediacodec-mvc=1` forces 2D, `=2` 3D
-  (Settings → Advanced → Custom libVLC options).
-- Needs the `mvc3d` kernel module, installed by VLC FEL like `dvfel` (one root question).
-
-## Dual layer files (DTDL)
-
-Profile 7 with the enhancement layer (EL + RPU) in a track or PID of its own is turned into the single track
-form by VLC's demux: each EL access unit is appended to the base layer access unit with the same DTS (every EL
-NAL unit wrapped in a NAL unit of type 63, the RPU last), so it plays exactly like an STDL file.
-
-- **MP4**: an EL track `dvhe`/`dvh1` at a quarter of the base layer's size next to the HEVC base layer track
-  (the EL track gets no stream of its own; its parameter sets are added at IRAP pictures when not in-band).
-- **m2ts / ts**: the Dolby Vision video stream descriptor without the base layer (its dependency PID), or
-  Ultra HD Blu-ray's HEVC PID 0x1015 next to 0x1011 (also when the PMT spans several packets).
-- Tested on an LG OLED (Dolby Vision): two DTDL MP4s, the same as m2ts, and a cut of an Ultra HD Blu-ray
-  main movie m2ts (80 Mbps, FEL): all frames composed, pause and seeks.
-- Also fixed on the way, in VLC's MP4 demux: with an edit list skipping the composition delay, the first
-  pictures of B-frame streams got wrong (even duplicate) presentation times.
-
-## Audio bitstream (passthrough)
-
-Settings → Audio → *Digital audio output (passthrough)* (off by default) sends the audio undecoded, as IEC 61937,
-over HDMI, for the formats both the HDMI output and the sink (EDID) accept. VLC 3.0's `android_audiotrack` module
-could already do pass-through; what it lacked on these players:
-
-- **TrueHD** was never offered: Android's HDMI device lists no `TRUEHD` encoding on the Amlogic HAL, although the
-  sink's EDID has it. libvlcjni now also takes `ENCODING_DOLBY_MAT` and `ENCODING_E_AC3_JOC`, and on an HDMI device
-  with IEC 61937 the `MAT` line of `/sys/class/amhdmitx/amhdmitx0/aud_cap` (readable by apps) as TrueHD
-  (`vlc/jni-patches/0001`). TrueHD goes out as MAT on 8 channels, 192 kHz (HBR); the MAT framing now places every
-  TrueHD frame by its input timing (as FFmpeg's `spdifenc`) instead of 24 fixed slots, which dropped a whole MAT
-  frame (20 ms) whenever one frame did not fit.
-- **DTS-HD MA / DTS:X** went out on the 2 channel 192 kHz carrier, where most MA tracks do not fit, so `tospdif`
-  fell back to the DTS core for good. Now on 8 channels, 192 kHz (HBR, the repetition period counted in IEC 60958
-  frames, 32768 byte bursts); DTS core only if the 8 channel IEC 61937 output cannot be created.
-- **Sync:** in pass-through `TimeGet` reported no delay, so VLC played the audio ahead by what it buffered. The
-  IEC 61937 output now reports its delay like PCM (`--no-audiotrack-passthrough-delay`: the old behaviour).
-- **Fallback to PCM after a restart:** AudioFlinger does not give out a direct output just released for ~0.85 s
-  (`status -38`), so the DTS packetizer's first restart and track changes fell back to PCM. A pass-through
-  output restarted within 1.5 s now retries its primary format every 50 ms first.
-- The current output is written to `<app files>/audioout` (`bitstream truehd 192000 8`, `pcm 48000 6`, `off`).
-
-The packers' output was checked byte for byte against FFmpeg's `-f spdif` (DTS-HD MA 5.1, TrueHD 7.1). Tested on
-a Dune HD Pro 8K Plus (R22): TrueHD (MAT 8 ch 192 kHz), DTS-HD MA (8 ch 192 kHz), E-AC-3, AC-3, DTS as reported
-by the HDMI driver, track changes and seeks. A track change gives ~1.5 s of silence (VLC 3's restart, PCM too).
-
-## Download
-
-Releases: <https://github.com/djnice/vlc-fel-android/releases> (APK, read `README.txt`).
-
-## Requirements
-
-- Amlogic S928X Dune HD or R_volution player with the Dune HD **R22 or R24** Android firmware.
-  Tested: Dune HD Pro 8K Plus, firmware `250815_1012_r22`; Dune HD Pro One 8K Plus, firmware
-  `260303_1721_r24` and its 2026-08-27 R24 update (one module build for all; no symbol version differences): playback,
-  pause / seek, the module installation (R22 with root access off, R24 with it on) and the module loading
-  at boot.
-- Or an Amlogic S905X4 Dune HD player with the **R24** Android firmware (kernel 5.4.125). Tested: Dune HD Pro
-  Vision 4K, firmware `260303_1721_r24` (see [Amlogic S905X4](#amlogic-s905x4-sc2-dune-hd)); R22 not tested.
-- Profile 7 FEL files: single track (STDL, e.g. MKV remuxes) or dual track / dual PID (DTDL: MP4, m2ts).
-- 3D MVC: MKV / `.mk3d`, m2ts with the dependent view PID, `.ssif`; a 3D display (frame packing 1080p24).
-  Tested with an Optoma 1080p 3D projector on both players.
-- Root access for the one-time module installation (the firmware's `sud`; VLC FEL asks to switch it on for
-  the installation and switches it off again).
-- USB / internal drives: the player's media index leaves them out, so on Android 11 only an app with "all files
-  access" sees their files (the storage permission shows the folders only), and the firmware has no settings
-  page for that access. Since v0.2.9 VLC FEL grants it to itself with root at its start (the root access
-  switched on for under a second if it is off, then back as it was).
-
-## How the module gets installed
-
-libdvfelplay carries the `dvfel` kernel module. When VLC FEL plays the first profile 7 FEL file and the
-module is not loaded (or older):
-
-1. `su` – if the firmware's root access is off (`persist.vendor.root_access=0`), a dialog asks to switch it
-   on for the installation ("Install" / "No"); the previous value is restored afterwards. A "No" is
-   remembered (the file then plays without the enhancement layer, as profile 8.1).
-2. The module is loaded. The firmware kernel only **warns** about symbol CRC mismatches and loads it
-   anyway; such warnings go to the log (`adb logcat -s dvfelplay`, `tools/fwcheck.sh`).
-3. The module goes to `<FS_PREFIX>/config/dvfel/dvfel.ko` and a boot script to
-   `<FS_PREFIX>/config/boot/dvfel.sh`, which the firmware runs as root at every boot (R24: `binit.sh`,
-   R22: the `dunehd_init` service script `/system/xbin/dunehd/init`). A newer module is never replaced
-   by an older one.
-
-On an S905X4 the same steps install the SC2 build of the module (`kernel/sc2/`) instead.
-
-libmvc3dplay installs the `mvc3d` module the same way (`config/mvc3d/mvc3d.ko`, `config/boot/mvc3d.sh`) when
-the first MVC file is to play in 3D.
-
-## Repository
-
-| Path | Content |
+| Test | Result |
 |---|---|
-| `kernel/` | `dvfel` kernel module (GPL-2.0+): vfm node between video_composer and video_render, VICP A, EL import, GPU job interface with direct display buffers, lead time (`dvfel_uapi.h`). Builds for the Dune 5.4 GKI kernel. |
-| `kernel/sc2/` | `dvfel` kernel module for the Amlogic S905X4 (SC2, GPL-2.0+): `dveldec` vframe provider for the Dolby Vision driver, BL/EL pairing by the player's hints (pts + RPU CRC), kprobes on the driver, EL release fences (`dvfel_sc2_uapi.h`). Builds for the Dune 5.4.125 SC2 kernel. |
-| `libdvfelplay/` | The player side as a C library (GPL-2.0+): access unit filter (P7 → P8.1, EL extraction), EL decoder, GPU composer (`felgpu`), BL/EL pairing, vsync-aligned render times, lead time, the S905X4 path (EL pictures to the SC2 module), the bundled modules and their installer. `include/dvfelplay.h` is the API. Builds with NDK r28c. |
-| `kernel/mvc3d/` | `mvc3d` kernel module (GPL-2.0+): vfm node between video_composer and video_render that replaces the frames by user space's frame packed pictures (`mvc3d_uapi.h`), lead time, and the HDMI frame packing probes for the stock hdmitx21 (R22 and R24). |
-| `libmvc3dplay/` | 3D MVC, player side (GPL-2.0+): the library in the player, `mvc3dhelper` (static aarch64: edge264-mvc decoding, frame packing), the bundled module and its installer, `edge264/` (edge264-mvc at `5757e71` + the picture tag patch). `include/mvc3dplay.h` is the API. |
-| `vlc/patches/` | Patches for VLC 3.0.x (`84177b2273`, as libvlcjni-3.x `0b8dc65` takes it): 0001 Dolby Vision decoder + FEL composition, 0002 vsync-aligned render times, 0003 lead time, 0004 pictures released ahead of their time, 0005 module installation, 0006 3D MVC, 0007 3D MVC lead time, 0008 3D MVC module installation, 0009 3D MVC from m2ts / `.ssif` (ts demux, h264 packetizer), 0010 Dolby Vision dual track / dual PID merging (mp4 and ts demux, MP4 presentation time fix), 0011 the demo mode option, 0012 subtitles drawn at the display's size, 0013 pictures released at their time before the subtitles (no dropped frames at subtitle changes), 0014 the live level 1 / level 5 of the RPUs for a player's information panel (a file in the app's files dir, only while asked for), 0015 Dolby Vision pictures released 140 ms ahead up to 30 fps, 0016 those levels in time with the picture on the screen, 0017 a disabled track plays when no track of its kind is enabled (Matroska FlagEnabled 0, MP4 tkhd), 0018 HDMI pass-through of DTS-HD MA (HBR) and TrueHD (MAT by input timing), in sync, 0019 a pass-through output restarted at once retries the one just released, 0020 no base layer picture let go ahead of its dual PID enhancement layer (a use after free in the ts merge). |
-| `vlc/jni-patches/` | Patches for libvlcjni-3.x's Java side (`0b8dc65`): 0001 TrueHD / E-AC-3 JOC pass-through detection (Android's MAT and JOC encodings, the Amlogic HDMI sink's `aud_cap`). |
-| `vlc/android-patches/` | Patches for the vlc-android app (`fc5fa1f`): 0001 the player menu's *Dolby Vision demo* switch, 0002 "all files access" with root on Dune / R_volution players (their USB / internal drives' files). |
-| `vlc/build-in-docker.sh` | The APK build (vlc-android `fc5fa1f`, libvlcjni-3.x, armeabi-v7a) in VideoLAN's docker image; package `org.videolan.vlc.fel`, name "VLC FEL". |
-| `tools/` | `kbuild.sh` (module build with the firmware's CRCs), `kbuild-sc2.sh` (the same for the S905X4 5.4.125 kernel), `modver.py` (CRC database/symvers from firmware modules), `fwcheck.sh` (does a build fit a player? trial load over adb), `sync.sh` (maintainer: copies the working sources here), `tests/` (cadence and pause/seek measurements, the stop / start / seek stress test `stopstart.sh`, over adb). |
-| `docs/NOTES.md` | Technical notes and pitfalls of this firmware, the lead time, VLC. |
+| 24 fps Profile 7 FEL diagnostic | FEL image verified visually |
+| 4K60 Profile 7 FEL | Experimental; frame pacing still needs work |
+| Pause/resume and forward/backward seeks | Playback recovers; diagnostic FEL text remains visible during seeks |
+| Stop and restart | Display buffers released and playback restarts |
 
-## Building (outline)
+A brief audio break remains during seeking. Some seek traces still contain short base-layer fallbacks, so this is not a claim of seamless playback for every file. Broader playback coverage still needs testing.
 
-1. Module: `tools/kbuild.sh kernel/` – clang 11.0.1 (`LLVM=1`, as the firmware kernel), a kernel tree
-   configured like the firmware, the Amlogic media headers matching the firmware's structures, and the
-   firmware's symbol CRCs (`modver.py db/symvers` from its vendor modules and `aml_media.ko`).
-   S905X4: `tools/kbuild-sc2.sh kernel/sc2` – the same compiler, a 5.4.125 Amlogic kernel tree configured
-   like the S905X4 firmware (its Amlogic structures checked against the firmware's `aml_media.ko`) and the
-   CRCs of its modules.
-2. Library: `DVFEL_KO=kernel/dvfel.ko DVFEL_KO_SC2=kernel/sc2/dvfel.ko libdvfelplay/build.sh` – NDK r28c,
-   libdovi (`LIBDOVI_DIR`, built for arm-linux-androideabi with cargo-c), API 26, armeabi-v7a (the players'
-   userspace is 32-bit); `DVFEL_KO_SC2` is optional.
-3. 3D MVC: `tools/kbuild.sh kernel/mvc3d`, `libmvc3dplay/edge264/build.sh`, `libmvc3dplay/build.sh`
-   (NDK r28c for the library, a static capable aarch64 gcc for the helper).
-4. VLC: `docker run -v vlcfel:/work -v $PWD:/src:ro -e PATCHES=/src/vlc/patches
-   -e APATCHES=/src/vlc/android-patches -e JPATCHES=/src/vlc/jni-patches
-   -e DVFELPLAY_SO=/src/libdvfelplay.so -e MVC3D_DIR=/src registry.videolan.org/vlc-debian-android-3.0:20260701183656
-   bash /src/vlc/build-in-docker.sh` (copy `libdvfelplay.so`, `libmvc3dplay.so` and `libmvc3dhelper.so` to
-   the repository root first; VLC's contribs are built from source the first time, which takes long), then
-   sign the APK with your own key.
+The upstream GPU demo and 3D MVC features are not supported by this Cube port. TrueHD/Atmos passthrough was checked on Fire OS. Enable digital audio passthrough in VLC; app/server transcoding can still change the supplied format.
 
-## Use / switches
+## Installation
 
-- Plays like VLC; profile 7 FEL files (single or dual track) are composed, MEL and profile 7 without EL play as profile 8.1,
-  other Dolby Vision profiles through the Dolby Vision decoder. VLC option `--no-mediacodec-dovi-fel`
-  (Settings → Advanced → Custom libVLC options) turns FEL composition off.
-- Test switches (`adb shell setprop`, read by libdvfelplay): `debug.dvfp.lead_ms` (lead time, 0: off),
-  `debug.dvfp.profile` (2: GPU frame times and the release lead to the log every 5 s), `debug.dvfp.dither`
-  (0 round, 1 dither, 2 half), `debug.dvfp.demo` (1: demo mode, like the menu switch).
-- Kernel statistics: `adb shell cat /sys/kernel/debug/dvfel/stats` (root): display cadence, `vsync:`,
-  `av: shown minus due vsync`; 3D MVC: `/sys/kernel/debug/mvc3d/stats` (jobs, frame packing state),
-  `adb logcat -s mvc3dplay` (helper statistics every 10 s).
+Install **Fire TV AV v0.2.0 experimental** on a supported rooted Cube and reboot. Install VLC FEL before or after the module; no player whitelist or additional reboot is needed. **The APK alone does not enable FEL.** Disable/remove the module and reboot to clear its in-memory corrections.
 
-## Status / known limits
+The app uses `org.videolan.vlc.fel` and can coexist with regular VLC. It shares the package name with upstream VLC FEL, so switching between differently signed builds may require uninstalling the other build first.
 
-- Dual layer: MP4 (non-fragmented) and m2ts / ts; not from Blu-ray ISO images / folders (libbluray), not from
-  fragmented MP4 or MKV with the EL in a second track.
-- Proof of concept: three models (two S928X, one S905X4), four firmware builds tested. 4K 50/60p FEL is too
-  heavy on the S928X (GPU time); on the S905X4 it is not tested.
-- 32-bit (armeabi-v7a) only, like the players' userspace.
-- The Dune auto frame rate does not switch back after stop until you return to the Dune home screen.
-- After a seek, 1–2 frames may be shown with the RPU mapping only (no EL residual), and the first frames
-  after a seek may be a vsync late while the chain fills.
-- Subtitles and the OSD are VLC's as usual; Dolby Vision itself is shown by the player's DV core.
-- 3D MVC: the GUI (VLC's controls, subtitles) shows in the left view only; Blu-ray ISO images / folders play
-  in 2D; frame packing only on the tested firmware builds (elsewhere: 2D); 1080p and 720p MVC only. After a
-  seek into an open GOP (Blu-ray discs), up to ~1 s may show the base view twice (2D) until the next key
-  picture. Some projectors drop the HDMI connection when switching from a 2160p desktop to frame packing,
-  which stops playback: use a 1080p desktop then.
+Cube-specific packages and instructions are in [this fork's releases](https://github.com/signde/vlc-fel-android/releases). Use the matching player and Gazelle helper, not the upstream Dune installer.
 
-## Changes
+## Source
 
-- **Dune HD plugin `2026.10.25.1-0.2.10`** (libdvfelplay only; the module stays `dvfel 2026.10.23.3`): the
-  firmware's copy of libdvfelplay is the one of v0.2.10-poc (`2026.10.25.2`), as the plugin
-  `dune_plugin_s928x_dvfel-2026.10.25.1-0.2.10.zip`. Playback on the S928X as with the plugin before; restart the
-  player after the installation (the library changed).
-- **v0.2.10-poc** (libdvfelplay `2026.10.25.2`, kernel modules `dvfel 2026.10.23.3` (S928X) and `dvfel
-  2026.10.25.4` (S905X4, new), VLC patch 0020, app patch 0001; 3D MVC unchanged): **Amlogic S905X4 Dune HD
-  players** – profile 7 FEL composed by the SoC's Dolby Vision core, the EL decoded by VLC FEL and handed to
-  the driver by the new SC2 module, see [Amlogic S905X4](#amlogic-s905x4-sc2-dune-hd); the demo mode's menu
-  item says *not available* there. On the S928X the bundled module is now `2026.10.23.3`, the one of the Dune HD
-  plugin below (its fixes are for the firmware's own player; VLC FEL plays as with `2026.10.15.1`), and on the
-  Dune HD r25 firmware, which brings the module itself, the firmware's module is used: VLC FEL installs nothing
-  there (the firmware unloads any other module version at every boot; with the newer bundled module VLC FEL
-  would otherwise ask for root at every start). **Dual PID m2ts: no FEL drop outs** (VLC patch 0020, by
-  @a1d4r): the ts demux let a base layer picture go on before its enhancement layer had come (a use after free in
-  the merge, after an EL PES with no length), so now and then a picture played without its EL and RPU.
-- **Dune HD plugin `dvfel 2026.10.23.3`** (kernel module only; the apps unchanged, their bundled module stays
-  `2026.10.15.1`): for the Dune HD firmware that brings the module itself (r25), as the plugin
-  `dune_plugin_s928x_dvfel-2026.10.23.3-0.2.10.zip`. In **Blu-ray menu mode** FEL is composed from the start of the
-  main movie and after seeks: the player keeps one video composer session across the titles, so the compositor
-  connected while the composer already played to the display and dvfel never got into the path (0 frames
-  composed); dvfel now joins the running path. **No stutter in a MEL / SDR title after a FEL one** (e.g. a 4K
-  59.94p MEL film after a FEL intro): dvfel stayed in the path without a compositor, copied every frame through
-  VICP (~25 ms per 2160p frame, ~40% of the frames dropped) and, passed through, put them out in pairs; it now
-  leaves the running path when the compositor is gone, so such titles play as without dvfel.
-- **v0.2.9-poc** (app patch 0002; modules, libdvfelplay and the VLC patches unchanged): the **files of USB /
-  internal drives** show (users' report: folders only). The player's media index leaves its drives out, and on
-  Android 11 an app without "all files access" sees only indexed files there; the firmware has no page to allow
-  it. VLC FEL now grants it to itself with root at its start: `su` if it is on, else the root access switched on
-  for the moment (~0.7 s measured) and back to its value, also after a crash in between (at the next start).
-- **v0.2.8-poc** (VLC patches 0018, 0019, libvlcjni patch 0001; modules and libdvfelplay unchanged): **audio as an
-  HDMI bitstream** (passthrough) – TrueHD (MAT) and DTS-HD MA on 8 channel 192 kHz HBR (TrueHD was not offered
-  before, of DTS-HD only the core went through), E-AC-3, AC-3, DTS; pass-through audio in sync with the picture; no
-  fallback to PCM after a track change. See [Audio bitstream](#audio-bitstream-passthrough).
-- **v0.2.7-poc** (libdvfelplay `2026.10.16.1`; modules and VLC patches unchanged): no **stutter in the FEL demo
-  mode**. Its level 1 measurement was read back from the GPU synchronously every frame, which stalled the
-  composition mid-frame; a heavy 4K 24p film went over its frame time in 30–39 of 100 frames. Now every 6th
-  frame is measured and read back without waiting (the readout changes 4 times a second anyway).
-- **v0.2.6-poc** (kernel module `dvfel 2026.10.15.1`, libdvfelplay `2026.10.15.3`; VLC patches unchanged): no
-  more **kernel panics** after quick stop / start / seek actions. When the display buffers were reallocated at a
-  playback start, dvfel could reserve a slot twice and hand the video composer its own copy of a frame; it now
-  keeps its reserved slots and gives back each upstream frame exactly once (anything else is refused and logged).
-  The boot script also turns off the Amlogic H.265 decoder's back-end fast check
-  (`decode_timeout_back_fast_check`), whose race with the back-end interrupt panicked the kernel
-  (`vh265_back_irq_cb`); the regular 200 ms back-end timeout still applies. **No flicker** with single track
-  files whose access units partly lack the EL and the RPU (muxed from a dual layer source with another EL
-  picture order): such a picture gets the last RPU again, and the EL decoder waits for its next key picture
-  instead of stalling. Test: `tools/tests/stopstart.sh`.
-- **v0.2.5-poc** (libdvfelplay `2026.10.15.1`, VLC patches 0016, 0017; kernel modules unchanged): no more
-  stutter for the rest of the film after a seek – once in a while the FEL's enhancement layer decoder got stuck
-  at a seek (pictures in it, nothing out); every frame then fell back to the base layer, late, and the next seek
-  did not help either. A stuck EL decoder is now emptied after 1.5 s and starts again at its next key picture.
-  libVLC: a track marked disabled (Matroska FlagEnabled 0, MP4 tkhd) is selected when no track of its kind is
-  enabled (VLC FEL's player picked such a track itself; other players on this libVLC got no picture / sound).
-- **v0.2.4-poc** (VLC patches 0014, 0015; libdvfelplay and kernel modules unchanged): no stutter with
-  subtitles on a **2160p output** either – up to 30 fps Dolby Vision pictures are handed to the display 140 ms
-  ahead (was 80 ms), so the 20–60 ms a subtitle change takes to render no longer costs a frame. With a 1080p
-  output 0.2.3 already did; with 2160p it still dropped a frame at many subtitle changes.
-- **v0.2.3-poc** (VLC patches 0012, 0013; libdvfelplay and kernel modules unchanged): no more stutter with
-  subtitles on – FEL dropped a frame at most subtitle changes (measured ~40 per minute on a 4K film, now
-  under 1). The subtitles are drawn at the display's size instead of the video's (3840x2160 → 1920x1080 on a
-  1080p desktop), and a picture is handed to the display at its time before the subtitle is drawn, also when
-  rendering the subtitle text took longer than its margin.
-- **v0.2.2-poc** (libdvfelplay `2026.10.13.1`, kernel modules unchanged: `dvfel 2026.10.07.1`,
-  `mvc3d 2026.10.12.3`): FEL demo mode – split screen with the measured level 1 of both halves and the RPU's
-  level 1, switchable from the player menu during playback (or always on with `--mediacodec-dovi-demo`).
-- **v0.2.1-poc** (kernel modules `dvfel 2026.10.07.1` (unchanged), `mvc3d 2026.10.12.3`, libmvc3dplay
-  `2026.10.12` with the helper fix): profile 7 FEL from dual track MP4 and dual PID m2ts (incl. Ultra HD
-  Blu-ray streams); 3D MVC from m2ts and `.ssif`; `mvc3d` finds the HDMI 3D flags in the firmware's code (the
-  R24 2026-08-27 update played 3D in 2D with 0.2.0); the 3D helper no longer hangs after some seeks.
-- **v0.2.0-poc** (kernel modules `dvfel 2026.10.07.1` (unchanged), `mvc3d 2026.10.12.2`, libmvc3dplay
-  `2026.10.12`): 3D MVC (Blu-ray 3D) in 3D with HDMI 1.4 frame packing, both views at full resolution
-  (software decoding of both views, the stock hdmitx21 made to output frame packing), from 1080p and 2160p
-  desktops; bundled `mvc3d` module installer.
-- **v0.1.0-poc** (kernel module `2026.10.07.1`, libdvfelplay `2026.10.07.1`): first release – VLC for
-  Android 3.7.2 Beta 3 with FEL composition, lead time, vsync-aligned release, bundled module installer.
+| Path | Purpose |
+|---|---|
+| [kernel/gazelle](kernel/gazelle/) | Gazelle helper, guarded driver corrections and frame ownership |
+| [libdvfelplay](libdvfelplay/) | Enhancement-layer decoding, pairing and seek handling |
+| [vlc](vlc/) | Upstream VLC, libVLC JNI and Android app patches |
+| [Port notes](docs/gazelle-port.md) | Current checkpoint and firmware-specific implementation |
 
-## License
+The APK uses upstream VLC FEL v0.2.10-poc with this fork's rebuilt `libdvfelplay.so`, Gazelle AudioTrack fixes and the HTTPS close correction. See [build/provenance notes](docs/BUILD.Gazelle.md). Other platform implementations remain in the source for upstream comparison; their firmware instructions and release notes are available in the [original repository](https://github.com/djnice/vlc-fel-android).
 
-GPL-2.0-or-later (VLC, libdvfelplay, libmvc3dplay and the kernel modules); edge264-mvc is BSD-2-Clause.
-Dolby Vision is a trademark of Dolby Laboratories; this project is not affiliated with Dolby, Dune HD,
-R_volution or VideoLAN.
+## License and credits
+
+GPL-2.0-or-later for this project's player library and kernel code; see [LICENSE](LICENSE) and the notices in individual files. The retained edge264-mvc code is BSD-2-Clause. Upstream authorship and license notices are preserved.
+
+Original FEL implementation: [djnice](https://github.com/djnice) and contributors. Fire TV Cube 3 adaptation: [signde](https://github.com/signde). Built on VideoLAN's VLC and the upstream project's dependencies.
+
+Dolby Vision is a trademark of Dolby Laboratories. This project is not affiliated with Amazon, Dolby Laboratories, Dune HD or VideoLAN.

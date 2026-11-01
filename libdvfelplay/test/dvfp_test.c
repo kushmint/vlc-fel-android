@@ -40,6 +40,10 @@
 #include <time.h>
 #include <unistd.h>
 
+void *el_probe_start(int w, int h);
+void el_probe_queue(void *, const unsigned char *, size_t, int64_t);
+void el_probe_stop(void *);
+
 #define TAG "dvfp_test"
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 
@@ -99,6 +103,13 @@ static void* out_thread(void* arg)
         LOG("output format %s", f ? AMediaFormat_toString(f) : "?");
         if (f)
           AMediaFormat_delete(f);
+      }
+      else if (i != AMEDIACODEC_INFO_TRY_AGAIN_LATER &&
+               i != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
+      {
+        LOG("fatal BL dequeue output error: %zd", i);
+        g.stop = 1;
+        break;
       }
       continue;
     }
@@ -196,11 +207,7 @@ static void play(void)
       dvfp_module_version(ver, sizeof(ver)), dvfp_available());
 
   const int fel = want_fel && ri.profile == 7 && ri.el_type == DVFP_EL_FEL && dvfp_available();
-  dvfp* d = ri.profile == 7 ? dvfp_open(w, h, fel ? DVFP_MODE_FEL : DVFP_MODE_CONVERT) : NULL;
-  if (fel && !d)
-    d = dvfp_open(w, h, DVFP_MODE_CONVERT);
-  LOG("dvfelplay %s: %s", dvfp_version(),
-      !d ? "not used" : dvfp_mode(d) == DVFP_MODE_FEL ? "FEL composition" : "8.1 conversion");
+  dvfp* d = NULL; /* Gazelle must reserve its primary DV decoder before EL. */
 
   /* the base layer decoder */
   char codec_name[PROP_VALUE_MAX] = {0};
@@ -240,11 +247,20 @@ static void play(void)
     release_name(codec, name);
   }
 
+  d = ri.profile == 7 ? dvfp_open(w, h, fel ? DVFP_MODE_FEL : DVFP_MODE_CONVERT) : NULL;
+  if (fel && !d)
+    d = dvfp_open(w, h, DVFP_MODE_CONVERT);
+  LOG("dvfelplay %s: %s", dvfp_version(),
+      !d ? "not used" : dvfp_mode(d) == DVFP_MODE_FEL ? "FEL composition" : "8.1 conversion");
+
   struct out_ctx o = {.codec = codec};
   pthread_mutex_init(&o.lock, NULL);
   pthread_t ot;
   pthread_create(&ot, NULL, out_thread, &o);
 
+  /* Explicit diagnostic, one pass only; never combined with actual FEL injection. */
+  void *el_probe = prop_int("debug.dvfp.test.elprobe", 0) && !fel && loops == 1 && seek == 0
+                   ? el_probe_start(w, h) : NULL;
   uint64_t queued = 0;
   int have = 1;
   int64_t first_pts = a.pts, next_seek = a.pts + 10000000LL;
@@ -281,13 +297,21 @@ static void play(void)
         next_seek = a.pts + 10000000LL;
         LOG("seek: flush, on at %.3f s", (a.pts - first_pts) / 1e6);
       }
+      el_probe_queue(el_probe, a.data, a.size, a.pts);
       const uint8_t* p = a.data;
       size_t n = a.size;
       if (d)
         dvfp_filter(d, a.data, a.size, &p, &n);
       ssize_t idx;
       while ((idx = AMediaCodec_dequeueInputBuffer(codec, 10000)) < 0 && !g.stop)
-        ;
+      {
+        if (idx != AMEDIACODEC_INFO_TRY_AGAIN_LATER)
+        {
+          LOG("fatal BL dequeue input error: %zd", idx);
+          g.stop = 1;
+          break;
+        }
+      }
       if (idx < 0)
         break;
       size_t cap = 0;
@@ -314,6 +338,7 @@ static void play(void)
       usleep(100000);
   }
 
+  el_probe_stop(el_probe);
   o.stop = 1;
   pthread_join(ot, NULL);
   struct dvfp_stats s;

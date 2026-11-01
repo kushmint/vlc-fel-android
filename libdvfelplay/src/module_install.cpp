@@ -242,6 +242,16 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   std::lock_guard<std::mutex> l(lock);
 
   SetMsg(msg, msg_size, "");
+  char board[PROP_VALUE_MAX] = {};
+  __system_property_get("ro.board.platform", board);
+  if (!strcmp(board, "gazelle"))
+  {
+    // The Gazelle experiment is manually loaded and strictly session-only.
+    // Never run the Dune boot installer or replace a module on this device.
+    if (dvfp_available()) return DVFP_MODULE_READY;
+    SetMsg(msg, msg_size, "Gazelle test helper is not loaded or accessible");
+    return DVFP_MODULE_FAILED;
+  }
   if (Ready())
   {
     if (FirmwareModule() && !fw_logged)

@@ -1,0 +1,28 @@
+From: signde <37275788+signde@users.noreply.github.com>
+Subject: [PATCH] http: do not wait for peer TLS shutdown when discarding a connection
+
+An HTTPS seek abandons the old response. A duplex TLS shutdown can receive
+and queue that response while waiting for close_notify, exhausting memory
+on large Plex streams. Send close_notify without waiting, then close the
+connection as before. Certificate verification and encryption are unchanged.
+
+--- a/modules/access/http/h1conn.c
++++ b/modules/access/http/h1conn.c
+@@ -128,7 +128,7 @@
+     if (conn->conn.tls != NULL)
+     {
+         vlc_http_dbg(CO(conn), "connection failed");
+-        vlc_tls_Shutdown(conn->conn.tls, true);
++        vlc_tls_Shutdown(conn->conn.tls, false);
+         vlc_tls_Close(conn->conn.tls);
+         conn->conn.tls = NULL;
+     }
+@@ -306,7 +306,7 @@
+ 
+     if (conn->conn.tls != NULL)
+     {
+-        vlc_tls_Shutdown(conn->conn.tls, true);
++        vlc_tls_Shutdown(conn->conn.tls, false);
+         vlc_tls_Close(conn->conn.tls);
+     }
+     free(conn);

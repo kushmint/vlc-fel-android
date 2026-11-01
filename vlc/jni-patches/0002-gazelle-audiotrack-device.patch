@@ -1,0 +1,28 @@
+From: signde <37275788+signde@users.noreply.github.com>
+Subject: [PATCH] audio: preserve Gazelle HDMI passthrough when selecting AudioTrack
+
+--- a/libvlc/src/org/videolan/libvlc/util/HWDecoderUtil.java
++++ b/libvlc/src/org/videolan/libvlc/util/HWDecoderUtil.java
+@@ -160,6 +160,8 @@
+      * (By default, returns ALL, i.e AudioTrack + OpenSles)
+      */
+     public static AudioOutput getAudioOutputFromDevice() {
++        if ("gazelle".equals(android.os.Build.DEVICE))
++            return AudioOutput.AUDIOTRACK;
+         for (AudioOutputBySOC aoutBySOC : sAudioOutputBySOCList) {
+             final String prop = getSystemPropertyCached(aoutBySOC.key);
+             if (prop != null) {
+--- a/libvlc/src/org/videolan/libvlc/MediaPlayer.java
++++ b/libvlc/src/org/videolan/libvlc/MediaPlayer.java
+@@ -995,6 +995,11 @@
+ 
+         if (mListenAudioPlug)
+             registerAudioPlug(true);
++
++        // A new output backend needs the HDMI device even if the cached name is unchanged.
++        if (ret && mListenAudioPlug && "gazelle".equals(android.os.Build.DEVICE)
++                && mAudioPlugOutputDevice != null)
++            nativeSetAudioOutputDevice(mAudioPlugOutputDevice);
+ 
+         return ret;
+     }

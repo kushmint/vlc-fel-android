@@ -79,11 +79,20 @@
 #define DRM_FORMAT_ABGR8888 0x34324241 /* 'AB24' */
 #endif
 
-#define DVFP_VERSION "2026.10.25.2"
+#define DVFP_VERSION "2026.10.28.1"
 
 namespace
 {
 constexpr const char* DVFEL_DEV = "/dev/dvfel";
+
+std::string DevicePath()
+{
+  const std::string scoped = std::string(DVFEL_DEV) + "." + std::to_string(getuid());
+  struct stat st{};
+  if (lstat(scoped.c_str(), &st) == 0 && S_ISCHR(st.st_mode))
+    return scoped;
+  return DVFEL_DEV;
+}
 // the kernel module shows the composed frames directly from this version on
 constexpr const char* MIN_MODULE = "2026.10.06.2";
 // 4: with the lead time (DVFEL_IOC_SET_LEAD) more frames are in the chain
@@ -241,13 +250,38 @@ std::string ReadLine(const char* path)
 
 // an Amlogic S905X4 (SC2): FEL composition by the SoC's Dolby Vision core
 // (the dvfel SC2 module), not on the GPU
-bool IsSc2()
+bool UsesHardwareComposer()
 {
   static const bool sc2 = [] {
     char v[PROP_VALUE_MAX] = {};
-    return __system_property_get("ro.board.platform", v) > 0 && !strcmp(v, "sc2");
+    return __system_property_get("ro.board.platform", v) > 0 &&
+           (!strcmp(v, "sc2") || !strcmp(v, "gazelle"));
   }();
   return sc2;
+}
+
+bool IsGazelleBoard()
+{
+  static const bool gazelle = [] {
+    char board[PROP_VALUE_MAX] = {};
+    return __system_property_get("ro.board.platform", board) > 0 && !strcmp(board, "gazelle");
+  }();
+  return gazelle;
+}
+
+// Gazelle's MediaCodec registry uses the original HEVC component name.
+const char* HardwareElCodec()
+{
+  static const std::string codec = [] {
+    char name[PROP_VALUE_MAX] = {};
+    __system_property_get("debug.dvfp.el_codec", name);
+    if (name[0]) return std::string(name);
+    char board[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.board.platform", board);
+    return std::string(!strcmp(board, "gazelle") ?
+                       "OMX.amlogic.hevc.decoder.awesome" : HW_EL_CODEC);
+  }();
+  return codec.c_str();
 }
 
 int PropInt(const char* name, int fallback)
@@ -689,9 +723,11 @@ public:
 
 private:
   typedef void (*FrameCb64)(int64_t, void*);
+  typedef void (*FrameCbLegacy)(long, void*);
   struct AChoreographer;
   AChoreographer* (*m_getInstance)() = nullptr;
   void (*m_post64)(AChoreographer*, FrameCb64, void*) = nullptr;
+  void (*m_postLegacy)(AChoreographer*, FrameCbLegacy, void*) = nullptr;
   AChoreographer* m_chor = nullptr;
   std::atomic<int64_t> m_last{0};
   std::atomic<int64_t> m_period{0};
@@ -709,16 +745,46 @@ private:
     {
       m_getInstance = reinterpret_cast<decltype(m_getInstance)>(dlsym(lib, "AChoreographer_getInstance"));
       m_post64 = reinterpret_cast<decltype(m_post64)>(dlsym(lib, "AChoreographer_postFrameCallback64"));
+      if (PropInt("debug.dvfp.legacy_vsync", 1))
+        m_postLegacy = reinterpret_cast<decltype(m_postLegacy)>(dlsym(lib, "AChoreographer_postFrameCallback"));
     }
     ALooper* looper = ALooper_prepare(0);
-    if (!looper || !m_getInstance || !m_post64 || !(m_chor = m_getInstance()))
+    if (!looper || !m_getInstance || (!m_post64 && !m_postLegacy) || !(m_chor = m_getInstance()))
     {
-      LOGW("no AChoreographer (API 29+): render times are not aligned to the vsync");
+      LOGW("no AChoreographer: render times are not aligned to the vsync");
       return;
     }
-    m_post64(m_chor, &VsyncTracker::OnFrame, this);
+    if (!m_post64)
+      LOGI("using API24 Choreographer with monotonic timestamp reconstruction");
+    Post();
     while (true)
       ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
+  }
+
+  void Post()
+  {
+    if (m_post64)
+      m_post64(m_chor, &VsyncTracker::OnFrame, this);
+    else
+      m_postLegacy(m_chor, &VsyncTracker::OnFrameLegacy, this);
+  }
+
+  static void OnFrameLegacy(long frameTimeNanos, void* data)
+  {
+    int64_t full = frameTimeNanos;
+    if (sizeof(long) == 4)
+    {
+      // API24 truncates nanoseconds to long on ARM32. Reconstruct the nearest
+      // CLOCK_MONOTONIC epoch, including a wrap between vsync and callback.
+      timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      const int64_t now = int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+      const uint32_t lowDelta = uint32_t(frameTimeNanos) - uint32_t(now);
+      const int64_t delta = lowDelta < 0x80000000u ? int64_t(lowDelta)
+                                               : int64_t(lowDelta) - 0x100000000LL;
+      full = now + delta;
+    }
+    OnFrame(full, data);
   }
 
   static void OnFrame(int64_t frameTimeNanos, void* data)
@@ -749,7 +815,7 @@ private:
       }
     }
     t->m_last = frameTimeNanos;
-    t->m_post64(t->m_chor, &VsyncTracker::OnFrame, t);
+    t->Post();
   }
 };
 } // namespace
@@ -816,11 +882,16 @@ private:
   // SC2: composition by the Dolby Vision core (FEL mode on an S905X4)
   bool m_sc2{false};
   std::set<uint32_t> m_sc2Ids;             // EL pictures the kernel holds (ids), m_lock
+  struct HeldImage { AImage* image; int fence; };
+  std::map<uint32_t, HeldImage> m_sc2Images; // m_lock, release only after display DONE
+  bool m_sc2HoldImages{false};
+  std::set<uint32_t> m_sc2EpochIds;        // held pictures queued since the EL decoder flush, m_lock
   std::atomic<int> m_sc2Held{0};           // their number
   int m_sc2MaxImages{SC2_EL_IMAGES};       // the reader's images
   int m_sc2Buffers{SC2_EL_BUFFERS};        // pictures in the decoder + with the kernel
   std::thread m_sc2DoneThread;
   uint64_t m_sc2QueueErrors{0};
+  uint64_t m_commits{0}, m_lastFlushCommit{0}; // decoder input thread only
   std::atomic<bool> m_stop{false};
   std::atomic<int> m_leadUs{0}; // the kernel holds the frames back by this (DVFEL_IOC_SET_LEAD)
   std::atomic<int> m_demo{0};   // dvfp_set_demo (debug.dvfp.demo 1 turns it on too)
@@ -1019,6 +1090,7 @@ void dvfp::Commit(int64_t pts)
     return;
   }
 
+  ++m_commits;
   std::shared_ptr<felgpu_meta> meta;
   if (!m_pendingRpu.empty())
     meta = ParseRpu(m_pendingRpu.data(), m_pendingRpu.size(), m_lastMeta);
@@ -1082,7 +1154,20 @@ void dvfp::Flush()
     return;
   if (m_sc2)
   {
-    // the frames before the seek are not shown any more (or without EL)
+    // Gazelle: VLC has already released BL surfaces ahead of their display
+    // time. Keep their EL/hints alive briefly before flushing this side.
+    // Diagnostic opt-in, bounded and stop-interruptible, never frees owned EL.
+    char board[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.board.platform", board);
+    const int drainMs = !strcmp(board, "gazelle") && m_elDecoded > 0 && m_commits != m_lastFlushCommit
+        ? std::clamp(PropInt("debug.dvfp.seek_drain_ms", 0), 0, 250) : 0;
+    m_lastFlushCommit = m_commits;
+    if (drainMs) {
+      LOGI("Gazelle seek: draining scheduled BL/EL for %d ms", drainMs);
+      const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(drainMs);
+      while (!m_stop && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     uint32_t what = DVFEL_SC2_FLUSH_EL | DVFEL_SC2_FLUSH_HINTS;
     ioctl(m_elDev, DVFEL_IOC_SC2_FLUSH, &what);
   }
@@ -1156,13 +1241,14 @@ bool dvfp::Start(int width, int height)
   m_noPairLogged = 0;
   m_noCrcLogged = 0;
 
-  if (IsSc2())
+  if (UsesHardwareComposer())
   {
     // the Dolby Vision core composes: the EL decoder only, its pictures to the kernel
     m_sc2 = true;
     m_sc2Held = 0;
-    m_sc2MaxImages = std::clamp(PropInt(PROP_SC2_IMAGES, SC2_EL_IMAGES), 3, 16);
-    m_sc2Buffers = std::clamp(PropInt(PROP_SC2_BUFFERS, SC2_EL_BUFFERS), 4, 16);
+    m_sc2HoldImages = IsGazelleBoard() && PropInt("debug.dvfp.hold_images",0);
+    m_sc2MaxImages = m_sc2HoldImages ? std::clamp(PropInt("debug.dvfp.hold_max",2),2,3) : std::clamp(PropInt(PROP_SC2_IMAGES, 1), 1, 2);
+    m_sc2Buffers = std::clamp(PropInt(PROP_SC2_BUFFERS, 6), 4, 7);
     if (!StartElDecoder())
     {
       m_sc2 = false;
@@ -1242,18 +1328,19 @@ bool dvfp::Start(int width, int height)
 
 bool dvfp::StartElDecoder()
 {
-  m_elDev = open(DVFEL_DEV, O_RDWR | O_CLOEXEC);
+  m_elDev = open(DevicePath().c_str(), O_RDWR | O_CLOEXEC);
   ANativeWindow* window = nullptr;
   bool ok = m_api.Load() && m_elDev >= 0;
   if (ok)
-    ok = m_api.newWithUsage(m_elWidth, m_elHeight, AIMAGE_FORMAT_PRIVATE_, AHB_USAGE_GPU_SAMPLED_IMAGE,
+    ok = m_api.newWithUsage(m_elWidth, m_elHeight, AIMAGE_FORMAT_PRIVATE_,
+                            AHB_USAGE_GPU_SAMPLED_IMAGE | (m_sc2 ? (1ULL << 11) : 0),
                             m_sc2 ? m_sc2MaxImages : HW_EL_IMAGES, &m_reader) == AMEDIA_OK &&
          AImageReader_getWindow(m_reader, &window) == AMEDIA_OK;
   if (ok)
   {
-    m_elCodec = AMediaCodec_createCodecByName(HW_EL_CODEC);
+    m_elCodec = AMediaCodec_createCodecByName(HardwareElCodec());
     AMediaFormat* fmt = AMediaFormat_new();
-    AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, "video/hevc");
+    AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, strstr(HardwareElCodec(), "dolby-vision") ? "video/dolby-vision" : "video/hevc");
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, m_elWidth);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, m_elHeight);
     ok = m_elCodec && AMediaCodec_configure(m_elCodec, fmt, window, nullptr, 0) == AMEDIA_OK &&
@@ -1262,7 +1349,7 @@ bool dvfp::StartElDecoder()
   }
   if (!ok)
   {
-    LOGE("cannot start the hardware EL decoder %s", HW_EL_CODEC);
+    LOGE("cannot start the hardware EL decoder %s", HardwareElCodec());
     if (m_elCodec)
       AMediaCodec_delete(m_elCodec);
     if (m_reader)
@@ -1274,7 +1361,7 @@ bool dvfp::StartElDecoder()
     m_elDev = -1;
     return false;
   }
-  LOGI("hardware EL decoder %s started (%dx%d)", HW_EL_CODEC, m_elWidth, m_elHeight);
+  LOGI("hardware EL decoder %s started (%dx%d)", HardwareElCodec(), m_elWidth, m_elHeight);
   return true;
 }
 
@@ -1398,7 +1485,17 @@ bool dvfp::Sc2Queue(AImage* image, int64_t pts)
     el.fd = h->data[0];
     el.rpu_crc = crc;
     el.pts_us = pts;
+    // Register ownership before the done consumer can erase this ID. A fast
+    // drop/flush can otherwise complete between QUEUE and insertion.
+    std::lock_guard<std::mutex> lock(m_lock);
     queued = ioctl(m_elDev, DVFEL_IOC_SC2_EL_QUEUE, &el) == 0;
+    if (queued) {
+      m_sc2Ids.insert(el.id);
+      m_sc2EpochIds.insert(el.id);
+      m_sc2Held = static_cast<int>(m_sc2Ids.size());
+      if (m_sc2HoldImages)
+        m_sc2Images.emplace(el.id,HeldImage{image,el.fence_fd});
+    }
     if (!queued && m_sc2QueueErrors++ < 10)
       LOGE("DVFEL_IOC_SC2_EL_QUEUE failed for %lld us: %s", (long long)pts, strerror(errno));
   }
@@ -1408,12 +1505,10 @@ bool dvfp::Sc2Queue(AImage* image, int64_t pts)
   }
   // the image goes back at once; the decoder waits on the fence before it
   // decodes into the buffer again (the display shows it until then)
-  AImage_deleteAsync(image, queued ? el.fence_fd : -1);
+  if (!queued || !m_sc2HoldImages)
+    AImage_deleteAsync(image, queued ? el.fence_fd : -1);
   if (!queued)
     return false;
-  std::lock_guard<std::mutex> lock(m_lock);
-  m_sc2Ids.insert(el.id);
-  m_sc2Held = static_cast<int>(m_sc2Ids.size());
   return true;
 }
 
@@ -1431,8 +1526,15 @@ void dvfp::Sc2DoneThread()
       continue;
     }
     std::lock_guard<std::mutex> lock(m_lock);
-    for (uint32_t i = 0; i < done.count && i < DVFEL_SC2_MAX_DONE; i++)
+    for (uint32_t i = 0; i < done.count && i < DVFEL_SC2_MAX_DONE; i++) {
       m_sc2Ids.erase(done.id[i]);
+      m_sc2EpochIds.erase(done.id[i]);
+      auto image=m_sc2Images.find(done.id[i]);
+      if (image!=m_sc2Images.end()) {
+        AImage_deleteAsync(image->second.image,image->second.fence);
+        m_sc2Images.erase(image);
+      }
+    }
     m_sc2Held = static_cast<int>(m_sc2Ids.size());
     if (done.count)
       m_elCond.notify_all();
@@ -1442,7 +1544,11 @@ void dvfp::Sc2DoneThread()
 void dvfp::Sc2ReleaseAll()
 {
   std::lock_guard<std::mutex> lock(m_lock);
+  for (auto& image:m_sc2Images)
+    AImage_deleteAsync(image.second.image,image.second.fence);
+  m_sc2Images.clear();
   m_sc2Ids.clear();
+  m_sc2EpochIds.clear();
   m_sc2Held = 0;
 }
 
@@ -1543,6 +1649,10 @@ void dvfp::ElThread()
         std::lock_guard<std::mutex> lock(m_lock);
         if (m_sc2)
         {
+          // Keep the displayed image out of the decoder's available queue,
+          // instead of returning an unsignaled fence that stalls reuse.
+          if (m_sc2HoldImages && m_sc2Images.size() >= static_cast<size_t>(m_sc2MaxImages))
+            return true;
           // no pool: the image goes to the kernel and back at once
           buf = 0;
         }
@@ -1570,6 +1680,11 @@ void dvfp::ElThread()
         unbusy();
         if (o == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED || o == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
           continue;
+        if (o < 0 && o != AMEDIACODEC_INFO_TRY_AGAIN_LATER)
+        {
+          LOGE("fatal EL dequeue output error: %zd", o);
+          m_stop = true;
+        }
         return true;
       }
       AMediaCodec_releaseOutputBuffer(codec, o, buf >= 0);
@@ -1731,10 +1846,14 @@ void dvfp::ElThread()
       ReleaseElFrame(f.second);
     m_elFrames.clear();
     m_noElBefore = INT64_MAX; // until the first IRAP of the EL
+    // Old display-owned pictures remain in m_sc2Ids and retain their fences.
+    // Only decoder preroll accounting starts a new epoch.
+    m_sc2EpochIds.clear();
   };
   int stalls = 0;
   uint64_t idleOuts = 0;
   auto idleFrom = std::chrono::steady_clock::now();
+  auto nextPaceTrace = idleFrom;
 
   while (!m_stop)
   {
@@ -1748,11 +1867,17 @@ void dvfp::ElThread()
         // SC2: the display paces it: the pictures in the decoder and the ones
         // the kernel holds (queued ahead of their frames, on display) need
         // reader images
-        if (m_sc2)
+        if (m_sc2) {
+          // An old displayed EL must remain protected, but it must not impose
+          // the steady-state feeding limit on a newly flushed decoder.
+          if (PropInt("debug.dvfp.seek_preroll", 0) && IsGazelleBoard() &&
+              m_sc2EpochIds.empty() && m_sc2Held < 2)
+            return m_elInFlight < EL_POOL - m_sc2Held.load();
           // nothing with the kernel (start, seek): the decoder may need more
           // pictures for its first output than the bound (no fence to wait on)
           return m_sc2Held == 0 ? m_elInFlight < EL_POOL
                                 : m_sc2Held < SC2_EL_AHEAD && m_sc2Held + m_elInFlight < m_sc2Buffers;
+        }
         // the pictures still in the decoder need pool buffers too (before
         // the first frame after a start or flush nothing can be evicted)
         if (static_cast<int>(m_elFrames.size()) + m_elInFlight >= EL_POOL)
@@ -1764,6 +1889,13 @@ void dvfp::ElThread()
       auto ready = [&] {
         return !m_elQueue.empty() && (m_elQueue.front().flush || m_elQueue.front().gap || paced());
       };
+      if (m_sc2 && PropInt("debug.dvfp.trace_pacing",0) && !m_elQueue.empty() &&
+          !ready() && std::chrono::steady_clock::now() >= nextPaceTrace) {
+        LOGI("Gazelle pace held=%d epoch=%zu inFlight=%d queued=%zu first=%lld inputs=%llu outputs=%llu",
+             m_sc2Held.load(),m_sc2EpochIds.size(),m_elInFlight.load(),m_elQueue.size(),(long long)m_elQueue.front().pts,
+             (unsigned long long)m_elInputs.load(),(unsigned long long)m_elOutputs.load());
+        nextPaceTrace=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
+      }
       m_elCond.wait_for(lock, std::chrono::milliseconds(5), [&] { return m_stop || ready(); });
       if (m_stop)
         break;
@@ -1911,6 +2043,12 @@ void dvfp::ElThread()
     bool flushed = false;
     while ((idx = AMediaCodec_dequeueInputBuffer(codec, 0)) < 0 && !m_stop)
     {
+      if (idx != AMEDIACODEC_INFO_TRY_AGAIN_LATER)
+      {
+        LOGE("fatal EL dequeue input error: %zd", idx);
+        m_stop = true;
+        break;
+      }
       if (!drain(5000))
       {
         std::unique_lock<std::mutex> lock(m_lock);
@@ -2125,7 +2263,7 @@ void dvfp::GpuThread(std::promise<bool> ready)
       break;
     }
 
-    dev = open(DVFEL_DEV, O_RDWR | O_CLOEXEC);
+    dev = open(DevicePath().c_str(), O_RDWR | O_CLOEXEC);
     ion = open(ION_DEV, O_RDONLY | O_CLOEXEC);
     const int heapId = ion >= 0 ? IonHeapId(ion) : -1;
     if (dev < 0 || heapId < 0)
@@ -2467,13 +2605,38 @@ const char* dvfp_module_version(char* buf, size_t size)
   return buf;
 }
 
+// Date/revision components must compare numerically: revision 10 follows 9.
+static bool ModuleVersionAtLeast(const std::string& value, const std::string& minimum)
+{
+  unsigned parts[2][4] = {};
+  const std::string* versions[2] = {&value, &minimum};
+  for (unsigned n = 0; n < 2; ++n) {
+    unsigned component = 0;
+    bool digit = false;
+    for (char c : *versions[n]) {
+      if (c >= '0' && c <= '9') {
+        if (parts[n][component] > 100000) return false;
+        parts[n][component] = parts[n][component] * 10 + (c - '0');
+        digit = true;
+      } else if (c == '.' && digit && component < 3) {
+        ++component;
+        digit = false;
+      } else return false;
+    }
+    if (!digit || component < 2) return false;
+  }
+  for (unsigned i = 0; i < 4; ++i)
+    if (parts[0][i] != parts[1][i]) return parts[0][i] > parts[1][i];
+  return true;
+}
+
 int dvfp_available(void)
 {
   const std::string v = ReadLine("/sys/module/dvfel/version");
-  // versions are dates (YYYY.MM.DD[.n]): compare as strings
-  if (IsSc2()) // the Dolby Vision core composes: no GPU buffers (ION)
-    return !v.empty() && v >= std::string(MIN_MODULE_SC2) && access(DVFEL_DEV, R_OK | W_OK) == 0;
-  return !v.empty() && v >= std::string(MIN_MODULE) && access(DVFEL_DEV, R_OK | W_OK) == 0 &&
+  // versions are dates with an optional numeric revision
+  if (UsesHardwareComposer()) // the Dolby Vision core composes: no GPU buffers (ION)
+    return !v.empty() && ModuleVersionAtLeast(v, MIN_MODULE_SC2) && access(DevicePath().c_str(), R_OK | W_OK) == 0;
+  return !v.empty() && ModuleVersionAtLeast(v, MIN_MODULE) && access(DevicePath().c_str(), R_OK | W_OK) == 0 &&
          access(ION_DEV, R_OK) == 0;
 }
 

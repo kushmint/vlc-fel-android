@@ -1,0 +1,7 @@
+*.apk
+*.idsig
+*.jks
+*.keystore
+*.password
+__pycache__/
+*.pyc

@@ -41,7 +41,7 @@ target_link_libraries(dvfelplay PRIVATE ${LIBDOVI_DIR}/lib/libdovi.a mediandk an
 target_link_options(dvfelplay PRIVATE -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,-z,max-page-size=16384)
 
 if(DVFP_BUILD_TEST)
-  add_library(dvfptest SHARED test/dvfp_test.c)
+  add_library(dvfptest SHARED test/dvfp_test.c test/el_probe.c)
   target_link_libraries(dvfptest PRIVATE dvfelplay mediandk android log)
   # ANativeActivity_onCreate must stay visible
   target_link_options(dvfptest PRIVATE -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384)

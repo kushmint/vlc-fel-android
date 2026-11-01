@@ -1,0 +1,13 @@
+From: signde <37275788+signde@users.noreply.github.com>
+Subject: [PATCH] audio: preserve Gazelle HDMI passthrough when selecting AudioTrack
+
+--- a/application/resources/src/main/java/org/videolan/resources/VLCOptions.kt
++++ b/application/resources/src/main/java/org/videolan/resources/VLCOptions.kt
+@@ -251,6 +251,7 @@
+     }
+ 
+     fun getAout(pref: SharedPreferences): String? {
++        if (Build.DEVICE == "gazelle") return "android_audiotrack"
+         var aout = -1
+         try {
+             aout = Integer.parseInt(pref.getString(KEY_AOUT, "-1")!!)
