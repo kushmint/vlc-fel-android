@@ -34,6 +34,13 @@ A brief audio break remains during seeking. Some seek traces still contain short
 
 The upstream GPU demo and 3D MVC features are not supported by this Cube port. TrueHD/Atmos passthrough was checked on Fire OS. Enable digital audio passthrough in VLC; app/server transcoding can still change the supplied format.
 
+## Known limitations
+
+- **Unsupported test clip:** `DV FEL All Layers Test (Woman at 80s).mkv`
+  (the rainbow pinwheel) has mismatched base/enhancement-layer GOPs and picture
+  ordering, contrary to [Profile 7's layer-alignment requirement](https://ott.dolby.com/OnDelKits/Dolby_Vision_Online_Delivery_Kit/v1/Documentation/Specs/Visio_Profiles/help_files/topics/c_notes_profile_public.html).
+  It is not supported and should not be used to judge FEL playback of normal movies.
+
 ## Installation
 
 Install **Fire TV AV v0.2.0 experimental** on a supported rooted Cube and reboot. Install VLC FEL before or after the module; no player whitelist or additional reboot is needed. **The APK alone does not enable FEL.** Disable/remove the module and reboot to clear its in-memory corrections.
