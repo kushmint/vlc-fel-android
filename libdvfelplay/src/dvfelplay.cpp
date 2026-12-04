@@ -703,9 +703,24 @@ public:
     }
     if (!last || period <= 0)
       return desired;
-    // the vsync nearest to the desired time, half a period before it
-    const double k = std::floor(double(desired - last) / double(period) + 0.5);
-    return last + int64_t(k * double(period)) - period / 2;
+    // djnice's v0.2.16 cadence fix: near the midpoint, timestamp jitter can
+    // round consecutive pictures onto the same vsync. Use the previous
+    // picture's cadence to choose between the two neighboring slots.
+    std::lock_guard<std::mutex> lk(m_snapLock);
+    const double slot = double(desired - last) / double(period);
+    const auto lower = int64_t(std::floor(slot));
+    auto nearest = int64_t(std::floor(slot + 0.5));
+    const int64_t delta = desired - m_prevDesired;
+    if (m_prevVsync && delta > 0 && delta < 4 * period && std::fabs(slot - lower - 0.5) < 0.15)
+    {
+      const auto elapsed = std::llround(double(delta) / double(period));
+      const auto predicted = int64_t(std::floor(double(m_prevVsync + elapsed * period - last) / double(period) + 0.5));
+      if (elapsed >= 1 && (predicted == lower || predicted == lower + 1))
+        nearest = predicted;
+    }
+    m_prevVsync = last + nearest * period;
+    m_prevDesired = desired;
+    return m_prevVsync - period / 2;
   }
 
   int64_t Period() const { return m_period; }
@@ -731,6 +746,8 @@ private:
   AChoreographer* m_chor = nullptr;
   std::atomic<int64_t> m_last{0};
   std::atomic<int64_t> m_period{0};
+  std::mutex m_snapLock;
+  int64_t m_prevVsync = 0, m_prevDesired = 0;
   std::atomic<int64_t> m_snapN{0}, m_snapLate{0}, m_snapSum{0}, m_snapMin{INT64_MAX};
   int64_t m_deltas[32] = {};
   int m_nDeltas = 0;
