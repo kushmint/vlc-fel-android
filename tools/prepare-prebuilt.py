@@ -4,7 +4,7 @@
 Requires Java, apktool 3.0.3 and patch. Output is unsigned; zipalign and sign it
 with your private release key. Source-build equivalents live under vlc/.
 """
-import argparse, hashlib, subprocess, tempfile, zipfile
+import argparse, hashlib, struct, subprocess, tempfile, zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__)
@@ -27,6 +27,14 @@ with tempfile.TemporaryDirectory() as temp:
  subprocess.run(['python3',str(ROOT/'tools/patch-prebuilt-http-close.py'),str(t/'libvlc.so'),str(t/'libvlc-fixed.so')],check=True)
  replacements={'classes6.dex':dex,'lib/armeabi-v7a/libdvfelplay.so':lib,'lib/armeabi-v7a/libvlc.so':(t/'libvlc-fixed.so').read_bytes()}
  with zipfile.ZipFile(a.base) as src,zipfile.ZipFile(a.output,'w') as dest:
+  # The pinned binary manifest contains a single typed integer with the
+  # upstream versionCode. Preserve its resource IDs and all other attributes.
+  manifest=src.read('AndroidManifest.xml')
+  old_code=struct.pack('<HBBI',8,0,0x10,13070130)
+  new_code=struct.pack('<HBBI',8,0,0x10,13070131)
+  if manifest.count(old_code)!=1:
+   p.error('Expected one upstream versionCode in the pinned manifest')
+  replacements['AndroidManifest.xml']=manifest.replace(old_code,new_code)
   for item in src.infolist():
    if item.filename.startswith('META-INF/') and (item.filename.endswith(('.SF','.RSA','.DSA','.EC')) or item.filename=='META-INF/MANIFEST.MF'):continue
    dest.writestr(item,replacements.get(item.filename,src.read(item.filename)))

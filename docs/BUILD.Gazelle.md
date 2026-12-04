@@ -16,10 +16,13 @@ that the full Android app was rebuilt from source for this release.
 
 Build `libdvfelplay/` with Android NDK 28.2.13676358, API 26, `armeabi-v7a`,
 `c++_static`, libdovi 3.3.2 for `armv7-linux-androideabi`, and both `DVFEL_KO`
-and `DVFEL_KO_SC2` empty. The release uses the same library build as Kodi FEL.
+and `DVFEL_KO_SC2` empty. This VLC build includes djnice's v0.2.16 frame-pacing
+fix. Strip the resulting shared library with the NDK's `llvm-strip`.
 The Magisk module supplies the kernel helper; do not embed a Dune helper.
 
-Run `tools/prepare-prebuilt.py --help`, then zipalign and sign the resulting APK.
+The packaging script sets Android version code `13070131` for the v0.1.1
+experimental release. Run `tools/prepare-prebuilt.py --help`, then zipalign
+and sign the resulting APK.
 The public release certificate is `release/certificate.pem`. Private signing
 material is not distributed. Signing changes do not alter DEX/native payloads.
 
