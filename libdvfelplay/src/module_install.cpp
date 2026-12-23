@@ -250,7 +250,10 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
     // by its own Magisk module. Never run the Dune boot installer or replace
     // a module on these devices.
     if (dvfp_available()) return DVFP_MODULE_READY;
-    SetMsg(msg, msg_size, "dvfel kernel module is not loaded or accessible");
+    char output[PROP_VALUE_MAX] = {};
+    __system_property_get("debug.dvfel.output", output);
+    SetMsg(msg, msg_size, !strcmp(output, "off") ? "Dolby Vision output is off in the dvfel module"
+                                                 : "dvfel kernel module is not loaded or accessible");
     return DVFP_MODULE_FAILED;
   }
   if (Ready())
